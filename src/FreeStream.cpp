@@ -1,4 +1,5 @@
 #pragma once
+#include <vector>
 #include <math.h>
 #include "Parameter.h"
 #include "FSConfig.h"
@@ -94,7 +95,32 @@ float linearInterp2D(float x0, float x1,
 }
 
 //#pragma acc routine //build a copy of function to run on device
-void freeStream(float **density, float ***shiftedDensity, parameters params, float tau)
+// The bicubic spline of the initial density in the 2+1D case (x, y; the density
+// at irap 0).  It depends on the initial density alone, so a caller that streams
+// the same density to many times builds it once and passes it to freeStream.
+gsl_spline2d *makeDensitySpline(float **density, parameters params)
+{
+  int DIM_X = params.DIM_X;
+  int DIM_Y = params.DIM_Y;
+  std::vector<double> x_vals(DIM_X), y_vals(DIM_Y), density_vals(DIM_X * DIM_Y);
+  for (int ix = 0; ix < DIM_X; ix++)
+  {
+    for (int iy = 0; iy < DIM_Y; iy++)
+    {
+      //note that internal indexing in gsl is tranposed!
+      int is = (DIM_Y * ix) + iy;
+      x_vals[ix] = getX(is, params);
+      y_vals[iy] = getY(is, params);
+      density_vals[(DIM_X * iy) + ix] = density[is][0];
+    }
+  }
+  gsl_spline2d *spline = gsl_spline2d_alloc(gsl_interp2d_bicubic, DIM_X, DIM_Y);
+  gsl_spline2d_init(spline, x_vals.data(), y_vals.data(), density_vals.data(), DIM_X, DIM_Y);
+  return spline;
+}
+
+void freeStream(float **density, float ***shiftedDensity, parameters params, float tau,
+                const gsl_spline2d *spline_in = nullptr)
 {
   int DIM_X = params.DIM_X;
   int DIM_Y = params.DIM_Y;
@@ -147,13 +173,27 @@ void freeStream(float **density, float ***shiftedDensity, parameters params, flo
 
   size_t nx = sizeof(x_vals) / sizeof(x_vals[0]);
   size_t ny = sizeof(y_vals) / sizeof(y_vals[0]);
-  gsl_spline2d *spline = gsl_spline2d_alloc(T, nx, ny);
-  gsl_interp_accel *xacc = gsl_interp_accel_alloc();
-  gsl_interp_accel *yacc = gsl_interp_accel_alloc();
-  gsl_spline2d_init(spline, x_vals, y_vals, density_vals, nx, ny);
+  // the caller's spline of the same density, or one built here (as before)
+  gsl_spline2d *spline_own = nullptr;
+  if (spline_in == nullptr)
+  {
+    spline_own = gsl_spline2d_alloc(T, nx, ny);
+    gsl_spline2d_init(spline_own, x_vals, y_vals, density_vals, nx, ny);
+  }
+  const gsl_spline2d *spline = spline_in ? spline_in : spline_own;
   //std::cout << "Bicubic splines initialized..."<< "\n";
 
-  #pragma omp parallel for
+  // One pair of lookup accelerators per thread: an accelerator caches the last
+  // interval it found and is written on every evaluation, so a pair shared by
+  // all threads made them contend for the same cache lines (no speed-up with
+  // threads) and raced.  The spline itself is only read here.
+  #pragma omp parallel
+  {
+  gsl_interp_accel *xacc = gsl_interp_accel_alloc();
+  gsl_interp_accel *yacc = gsl_interp_accel_alloc();
+  // dynamic: cells near the edge skip most of the work, so equal static shares
+  // left threads idle
+  #pragma omp for schedule(dynamic, 16)
   for (int is = 0; is < DIM; is++)
   {
     int ix = is / (DIM_Y * DIM_ETA);
@@ -277,10 +317,11 @@ void freeStream(float **density, float ***shiftedDensity, parameters params, flo
       } //for (int iphip = 0; iphip < DIM_PHIP; iphip++)
     } //for (int irap = 0; irap < DIM_RAP; irap++)
   } //for (int is = 0; is < DIM; is++)
-
-  gsl_spline2d_free(spline);
   gsl_interp_accel_free(xacc);
   gsl_interp_accel_free(yacc);
+  } // omp parallel
+
+  if (spline_own) gsl_spline2d_free(spline_own);
 }
 
 //this creates the initial G^(tau,tau) function, a function of spatial coordinates and rapidity

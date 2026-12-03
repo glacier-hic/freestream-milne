@@ -2,6 +2,11 @@
 
 #ifndef SRC_FREESTREAMMILNE_
 #define SRC_FREESTREAMMILNE_
+#include <chrono>
+#include <cstdlib>
+#include <cmath>
+#include <algorithm>
+#include <string>
 
 #include "evolutionDataStruct.h"
 //#include "Parameter.h"
@@ -26,6 +31,22 @@
 
 using namespace std;
 
+// A back-end for the expensive part of a time step: freeStream (the density at
+// the source point of every direction) and calculateStressTensor (the angular
+// integral), i.e. the ten T^{mu nu} components [ivar][is] at tau, e.g. on a GPU.
+// 2+1D only (DIM_ETA = DIM_RAP = 1, no baryon current); the Landau matching
+// stays here.  The caller keeps ownership.
+struct FSTensorBackend {
+    virtual ~FSTensorBackend() = default;
+    // The density at the nodes (index is = DIM_Y * ix + iy) and its bicubic
+    // spline's node derivatives dz/dx, dz/dy, d2z/dxdy; params as used here
+    // (DIM_PHIP after the arc-length minimum).  false: not usable, stay on the CPU.
+    virtual bool setup2d(const parameters &params, const float *z,
+                         const double *zx, const double *zy, const double *zxy) = 0;
+    virtual bool stress_tensor(float tau, float **stressTensor) = 0;
+    virtual std::string name() const = 0;
+};
+
 class FREESTREAMMILNE {
  private:
 
@@ -38,6 +59,14 @@ class FREESTREAMMILNE {
     struct parameters params;
 
     parameters * configure(const char * = "freestream_input");
+
+    // Use a back-end for freeStream + calculateStressTensor (2+1D); null: the CPU.
+    void set_tensor_backend(FSTensorBackend *backend) { tensor_backend_ = backend; }
+    FSTensorBackend *tensor_backend_ = nullptr;
+    // The last run: what did streaming + stress tensor ("CPU" or the back-end's
+    // name) and the wall time of the time loop [s].
+    std::string last_backend_;
+    double last_seconds_ = 0.0;
 
     // IS THIS VARIABLE NECESSARY
     int gridSize; //the total number of grid points in x, y, and eta : used for vector memory allocation
@@ -497,18 +526,85 @@ sec = omp_get_wtime();
 
 float tau0 = params.TAUJ;
 float tau = tau0;
+// 2+1D: the spline of the initial density is the same at every time step
+gsl_spline2d *density_spline = (params.DIM_ETA == 1) ? makeDensitySpline(density, params) : nullptr;
+double prof_trig = 0, prof_stream = 0, prof_tensor = 0, prof_eigen = 0, prof_out = 0, prof_backend = 0;
+
+// The back-end (e.g. the GPU) for streaming + stress tensor, 2+1D only.
+// FS_BACKEND_CHECK=1: each step on the CPU as well, and the largest difference
+// of T^{mu nu} printed (a test; the CPU's values are not used).
+bool use_backend = false;
+const auto loop_start = std::chrono::steady_clock::now();
+const bool check_backend = getenv("FS_BACKEND_CHECK") && atoi(getenv("FS_BACKEND_CHECK")) == 1;
+float **stressTensorCheck = nullptr;
+if (tensor_backend_ != nullptr) {
+  if (params.DIM_ETA == 1 && params.DIM_RAP == 1 && !params.BARYON && density_spline) {
+    std::vector<float> z(params.DIM);
+    std::vector<double> zx(params.DIM), zy(params.DIM), zxy(params.DIM);
+    gsl_interp_accel *xa = gsl_interp_accel_alloc();
+    gsl_interp_accel *ya = gsl_interp_accel_alloc();
+    for (int is = 0; is < params.DIM; is++) {
+      const double x = getX(is, params), y = getY(is, params);
+      z[is] = density[is][0];
+      zx[is] = gsl_spline2d_eval_deriv_x(density_spline, x, y, xa, ya);
+      zy[is] = gsl_spline2d_eval_deriv_y(density_spline, x, y, xa, ya);
+      zxy[is] = gsl_spline2d_eval_deriv_xy(density_spline, x, y, xa, ya);
+    }
+    gsl_interp_accel_free(xa);
+    gsl_interp_accel_free(ya);
+    use_backend = tensor_backend_->setup2d(params, z.data(), zx.data(), zy.data(), zxy.data());
+    printf("free streaming: streaming + stress tensor %s\n", use_backend
+           ? ("on " + tensor_backend_->name()).c_str()
+           : ("on the CPU (" + tensor_backend_->name() + " not usable)").c_str());
+  } else {
+    printf("free streaming: %s back-end is for 2+1D without baryon current: the CPU\n",
+           tensor_backend_->name().c_str());
+  }
+  if (use_backend && check_backend) stressTensorCheck = calloc2dArrayf(stressTensorCheck, 10, params.DIM);
+}
+double check_max_rel = 0.0;
+last_backend_ = use_backend ? tensor_backend_->name() : std::string("CPU");
 for (int it = 0; it <= n_t; it++)
 {
     tau = tau0 + (it)*tau_step;
     if (PRINT_SCREEN) printf("Time step %d \n", it);
     if (PRINT_SCREEN) printf("tau = %f \n", tau);
-    calculateHypertrigTable(hypertrigTable, params, tau);
-    freeStream(density, shiftedDensity, params, tau);
-    //Landau matching to find the components of energy-momentum tensor
-    //calculate the ten independent components of the stress tensor by integrating over rapidity and phi_p
-    calculateStressTensor(stressTensor, shiftedDensity, hypertrigTable, params, tau);
+    double t_a = omp_get_wtime();
+    double t_b = t_a, t_c = t_a, t_d = t_a;
+    if (use_backend && !tensor_backend_->stress_tensor(tau, stressTensor)) {
+      printf("free streaming: %s failed at tau = %f: the CPU from here on\n",
+             tensor_backend_->name().c_str(), tau);
+      use_backend = false;
+      last_backend_ = "CPU (after " + tensor_backend_->name() + " failed)";
+    }
+    if (use_backend) {
+      t_b = t_c = t_d = omp_get_wtime();
+      prof_backend += t_b - t_a;
+      t_a = t_b;
+    }
+    if (!use_backend || stressTensorCheck) {
+      float **target = use_backend ? stressTensorCheck : stressTensor;
+      calculateHypertrigTable(hypertrigTable, params, tau);
+      t_b = omp_get_wtime();
+      freeStream(density, shiftedDensity, params, tau, density_spline);
+      t_c = omp_get_wtime();
+      //Landau matching to find the components of energy-momentum tensor
+      //calculate the ten independent components of the stress tensor by integrating over rapidity and phi_p
+      calculateStressTensor(target, shiftedDensity, hypertrigTable, params, tau);
+      t_d = omp_get_wtime();
+    }
+    if (use_backend && stressTensorCheck) {
+      // relative to the largest |T^tt| of the step
+      float scale = 0.f;
+      for (int is = 0; is < params.DIM; is++) scale = std::max(scale, std::fabs(stressTensorCheck[0][is]));
+      for (int ivar = 0; ivar < 10; ivar++)
+        for (int is = 0; is < params.DIM; is++)
+          check_max_rel = std::max(check_max_rel, (double)std::fabs(stressTensor[ivar][is] - stressTensorCheck[ivar][is]) / std::max(scale, 1e-30f));
+    }
     //solve the eigenvalue problem for the energy density and flow velocity
     solveEigenSystem(stressTensor, energyDensity, flowVelocity, params, tau);
+    double t_e = omp_get_wtime();
+    prof_trig += t_b - t_a; prof_stream += t_c - t_b; prof_tensor += t_d - t_c; prof_eigen += t_e - t_d;
 
     //write energy density to fs history file here...
     if (params.evolutionInMemory == 0) {
@@ -521,6 +617,13 @@ for (int it = 0; it <= n_t; it++)
 }
 
 
+last_seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - loop_start).count();
+if (density_spline) gsl_spline2d_free(density_spline);
+if (stressTensorCheck) {
+  printf("free streaming: %s against the CPU, largest |T^{mu nu} difference| / max T^tt = %.3e\n",
+         tensor_backend_->name().c_str(), check_max_rel);
+  free2dArrayf(stressTensorCheck, 10);
+}
 //#pragma acc update host(shiftedDensity)
 free2dArrayf(density, params.DIM);
 if (params.BARYON) freeStream(chargeDensity, shiftedChargeDensity, params, params.TAU);
@@ -531,6 +634,7 @@ if (params.BARYON) free2dArrayf(chargeDensity, params.DIM);
 sec = omp_get_wtime() - sec;
 #endif
 if (PRINT_SCREEN) printf("Free streaming took %f seconds\n", sec);
+printf("FS profile: back-end %.3f s, hypertrig %.3f s, stream %.3f s, tensor %.3f s, eigen %.3f s (%d steps, %d threads)\n", prof_backend, prof_trig, prof_stream, prof_tensor, prof_eigen, n_t + 1, omp_get_max_threads());
 
 
 free3dArrayf(shiftedDensity, params.DIM, params.DIM_RAP);
