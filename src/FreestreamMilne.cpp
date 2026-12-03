@@ -416,9 +416,9 @@ if (params.BARYON) writeScalarToFileProjection(initialChargeDensity, (char *)"in
 //calculate transverse energy dependent freestreaming time
 if (params.E_DEP_FS == 1)
 {
-  printf("Calculating transverse energy dependent freestreaming time... \n");
+  if (PRINT_SCREEN) printf("Calculating transverse energy dependent freestreaming time... \n");
   float tau_fs = getEnergyDependentTau(initialEnergyDensity, params);
-  printf("Updating to DTAU = %f \n", tau_fs);
+  if (PRINT_SCREEN) printf("Updating to DTAU = %f \n", tau_fs);
   params.DTAU = tau_fs;
   params.TAU = params.TAU0 + params.DTAU; //update Landau Matching Time
   tau_step = (params.TAU - params.TAUJ) / n_t;
@@ -431,7 +431,7 @@ tau_LandauMatch = params.TAU;
 //now reset the number of points in phip based on freestreaming time
 float min_dx_dy = min(params.DX, params.DY);
 int nphip = int( ceil( (2.0 * M_PI * params.DTAU) / min_dx_dy ) );
-if (nphip > params.DIM_PHIP) printf("Updating number of points in phi_p to %d based on arc length \n", nphip);
+if (PRINT_SCREEN && nphip > params.DIM_PHIP) printf("Updating number of points in phi_p to %d based on arc length \n", nphip);
 params.DIM_PHIP = max(params.DIM_PHIP, nphip);
 
 
@@ -454,7 +454,7 @@ float totalEnergy = 0.0;
 for (int is = 0; is < params.DIM; is++) totalEnergy += initialEnergyDensity[is];
 if (params.DIM_ETA > 1) totalEnergy *= (params.TAU0 * params.DX * params.DY * params.DETA);
 else totalEnergy *= (params.DX * params.DY);
-printf("Total energy on grid before streaming : %f \n", totalEnergy);
+if (PRINT_SCREEN) printf("Total energy on grid before streaming : %f \n", totalEnergy);
 
 //convert the energy density profile into the initial density profile to be streamed and free memory
 convertInitialDensity(initialEnergyDensity, density, params);
@@ -553,6 +553,7 @@ if (tensor_backend_ != nullptr) {
     gsl_interp_accel_free(xa);
     gsl_interp_accel_free(ya);
     use_backend = tensor_backend_->setup2d(params, z.data(), zx.data(), zy.data(), zxy.data());
+    if (PRINT_SCREEN || !use_backend)
     printf("free streaming: streaming + stress tensor %s\n", use_backend
            ? ("on " + tensor_backend_->name()).c_str()
            : ("on the CPU (" + tensor_backend_->name() + " not usable)").c_str());
@@ -634,7 +635,7 @@ if (params.BARYON) free2dArrayf(chargeDensity, params.DIM);
 sec = omp_get_wtime() - sec;
 #endif
 if (PRINT_SCREEN) printf("Free streaming took %f seconds\n", sec);
-printf("FS profile: back-end %.3f s, hypertrig %.3f s, stream %.3f s, tensor %.3f s, eigen %.3f s (%d steps, %d threads)\n", prof_backend, prof_trig, prof_stream, prof_tensor, prof_eigen, n_t + 1, omp_get_max_threads());
+if (PRINT_SCREEN) printf("FS profile: back-end %.3f s, hypertrig %.3f s, stream %.3f s, tensor %.3f s, eigen %.3f s (%d steps, %d threads)\n", prof_backend, prof_trig, prof_stream, prof_tensor, prof_eigen, n_t + 1, omp_get_max_threads());
 
 
 free3dArrayf(shiftedDensity, params.DIM, params.DIM_RAP);
@@ -688,7 +689,7 @@ float totalEnergyAfter = 0.0;
 for (int is = 0; is < params.DIM; is++) totalEnergyAfter += stressTensor[0][is];
 if (params.DIM_ETA > 1) totalEnergyAfter *= (params.TAU * params.DX * params.DY * params.DETA);
 else totalEnergyAfter *= (params.TAU * params.DX * params.DY);
-printf("Total energy on grid after streaming : %f \n", totalEnergyAfter);
+if (PRINT_SCREEN) printf("Total energy on grid after streaming : %f \n", totalEnergyAfter);
 
 //check which fraction of total energy lies within freezeout surface, which lies in 'corona'
 float totalEnergyInsideHypersurf = 0.0;
@@ -699,7 +700,7 @@ for (int is = 0; is < params.DIM; is++)
 }
 if (params.DIM_ETA > 1) totalEnergyInsideHypersurf *= (params.TAU * params.DX * params.DY * params.DETA);
 else totalEnergyInsideHypersurf *= (params.TAU * params.DX * params.DY);
-printf("Fraction of energy contained in Freezeout Hypersurface : %f \n", totalEnergyInsideHypersurf / totalEnergyAfter);
+if (PRINT_SCREEN) printf("Fraction of energy contained in Freezeout Hypersurface : %f \n", totalEnergyInsideHypersurf / totalEnergyAfter);
 
 //write these to file
 ofstream energy_file;
@@ -720,8 +721,8 @@ calculateShearInvReynolds(energyDensity, pressure, shearTensor, R_pimunu_Inv, pa
 writeScalarToFileProjection(R_Pi_Inv, (char *)"R_Pi_Inv_projection", params);
 writeScalarToFileProjection(R_pimunu_Inv, (char *)"R_pimunu_Inv_projection", params);
 int ctr = (DIM_Y * DIM_ETA * ((DIM_X - 1) / 2)) + (DIM_ETA * ((DIM_Y - 1) / 2)) + ((DIM_ETA - 1) / 2);
-printf("R_Pi_Inv at center : %f \n", R_Pi_Inv[ctr]);
-printf("R_pimunu_Inv at center : %f \n", R_pimunu_Inv[ctr]);
+if (PRINT_SCREEN) printf("R_Pi_Inv at center : %f \n", R_Pi_Inv[ctr]);
+if (PRINT_SCREEN) printf("R_pimunu_Inv at center : %f \n", R_pimunu_Inv[ctr]);
 free(R_Pi_Inv);
 free(R_pimunu_Inv);
 
